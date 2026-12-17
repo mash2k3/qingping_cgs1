@@ -965,8 +965,10 @@ async def async_setup_entry(
         except Exception as e:
             _LOGGER.error("Error processing TLV message: %s", str(e))
 
-    await mqtt.async_subscribe(
-        hass, f"{MQTT_TOPIC_PREFIX}/{mac}/up", message_received, 1, encoding=None
+    config_entry.async_on_unload(
+        await mqtt.async_subscribe(
+            hass, f"{MQTT_TOPIC_PREFIX}/{mac}/up", message_received, 1, encoding=None
+        )
     )
     _LOGGER.info("Subscribed to MQTT topic: %s/%s/up", MQTT_TOPIC_PREFIX, mac)
 
