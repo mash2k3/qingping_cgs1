@@ -156,3 +156,54 @@ async def test_type17_batch_sets_value_when_no_realtime_data(cgs2):
 
     send({"type": "17", "sensorData": [_co2(700, now - 120), _co2(650, now - 60)]})
     assert sensors["co2"].native_value == 650
+
+
+@pytest.mark.parametrize("expected_lingering_tasks", [True])
+@pytest.mark.parametrize("message_type", ["12", "17"])
+async def test_disabled_pm_becomes_unavailable_and_recovers(cgs2, message_type):
+    send, sensors = cgs2
+    now = int(time.time())
+
+    def report(pm25, pm10):
+        point = {"timestamp": now, "pm25": {"value": pm25}, "pm10": pm10, "co2": 710}
+        send({"type": message_type, "sensorData": [point]})
+
+    report(8, 10)
+    report(99999, 99999)
+    for key in ("pm25", "pm10"):
+        assert not sensors[key].available
+        assert sensors[key].native_value is None
+    assert sensors["co2"].native_value == 710
+
+    report(0, 5)
+    assert sensors["pm25"].available and sensors["pm25"].native_value == 0
+    assert sensors["pm10"].available and sensors["pm10"].native_value == 5
+
+
+@pytest.mark.parametrize("expected_lingering_tasks", [True])
+async def test_batch_omits_disabled_pm_without_losing_other_readings(cgs2):
+    send, sensors = cgs2
+    now = int(time.time())
+    sensors["pm25"].entity_id = "sensor.test_pm25"
+    sensors["pm10"].entity_id = "sensor.test_pm10"
+    with patch(
+        "custom_components.qingping_cgs1.sensor._import_batch_statistics", AsyncMock()
+    ) as statistics, patch(
+        "custom_components.qingping_cgs1.sensor._write_batch_to_influxdb", AsyncMock()
+    ) as influx:
+        send({
+            "type": 17,
+            "sensorData": [
+                {"timestamp": now - 60, "pm25": 99999, "pm10": 4, "co2": 700},
+                {"timestamp": now, "pm25": 0, "pm10": {"value": 99999}, "co2": 710},
+            ],
+        })
+
+    expected = [
+        {"timestamp": now - 60, "pm10": 4, "co2": 700},
+        {"timestamp": now, "pm25": 0, "co2": 710},
+    ]
+    assert statistics.call_args.args[3] == expected
+    assert set(statistics.call_args.args[4]) == {"pm10", "pm25", "co2"}
+    assert influx.call_args.args[1] == expected
+    assert set(influx.call_args.args[2]) == {"pm10", "pm25"}

@@ -368,6 +368,11 @@ REALTIME_LIVE_WINDOW = OFFLINE_TIMEOUT_REALTIME
 MAX_FUTURE_SKEW = 300
 
 
+def _is_disabled_pm(sensor_type: str, value: int | float | str) -> bool:
+    """A disabled particulate sensor reports 99999 instead of a measurement."""
+    return sensor_type in (SENSOR_PM10, SENSOR_PM25) and float(value) == 99999
+
+
 def _json_point_timestamp(point: dict) -> int:
     """Return the device timestamp of a JSON sensorData point, or 0 if absent."""
     ts_data = point.get("timestamp")
@@ -716,12 +721,9 @@ async def async_setup_entry(
                     for key in ["temperature", "humidity", "co2", "pm25", "pm10", "tvoc"]:
                         if key in item:
                             s_data = item[key]
-                            if isinstance(s_data, dict):
-                                val = s_data.get("value")
-                                if val is not None:
-                                    point[key] = float(val)
-                            elif s_data is not None:
-                                point[key] = float(s_data)
+                            val = s_data.get("value") if isinstance(s_data, dict) else s_data
+                            if val is not None and not _is_disabled_pm(key, val):
+                                point[key] = float(val)
                     batch_points.append(point)
 
                 if batch_points:
@@ -733,9 +735,10 @@ async def async_setup_entry(
                         sensor_map["humidity"] = ("Humidity", "%")
                     if "co2" in sample:
                         sensor_map["co2"] = ("CO2", "ppm")
-                    if "pm25" in sample:
+                    # The first point may have a disabled PM reading.
+                    if any("pm25" in point for point in batch_points):
                         sensor_map["pm25"] = ("PM2.5", "µg/m³")
-                    if "pm10" in sample:
+                    if any("pm10" in point for point in batch_points):
                         sensor_map["pm10"] = ("PM10", "µg/m³")
                     if "tvoc" in sample:
                         sensor_map["tvoc"] = ("TVOC", "ppb")
@@ -787,21 +790,11 @@ async def async_setup_entry(
                         continue
                     if sensor._sensor_type in data:
                         s_data = data[sensor._sensor_type]
-                        if isinstance(s_data, dict):
-                            value = s_data.get("value")
-                            status = s_data.get("status")
-                            if sensor._sensor_type in [SENSOR_PM10, SENSOR_PM25] and value == 99999:
-                                sensor.set_unavailable()
-                            elif value is not None:
-                                sensor.update_from_latest_data(value)
-                                if sensor._sensor_type == SENSOR_BATTERY and battery_charging is not None:
-                                    sensor.update_battery_charging(battery_charging)
-                        else:
-                            value = s_data
-                            if value is not None:
-                                sensor.update_from_latest_data(value)
-                                if sensor._sensor_type == SENSOR_BATTERY and battery_charging is not None:
-                                    sensor.update_battery_charging(battery_charging)
+                        value = s_data.get("value") if isinstance(s_data, dict) else s_data
+                        if value is not None:
+                            sensor.update_from_latest_data(value)
+                            if sensor._sensor_type == SENSOR_BATTERY and battery_charging is not None:
+                                sensor.update_battery_charging(battery_charging)
 
         except json.JSONDecodeError:
             _LOGGER.error("Invalid JSON in MQTT message: %s", message.payload)
@@ -1247,6 +1240,9 @@ class QingpingDeviceSensor(CoordinatorEntity, SensorEntity):
     def update_from_latest_data(self, value):
         """Update the sensor with the latest data."""
         try:
+            if _is_disabled_pm(self._sensor_type, value):
+                self.set_unavailable()
+                return
             if self._sensor_type == SENSOR_TEMPERATURE:
                 temp_celsius = float(value)
                 if self._attr_native_unit_of_measurement == UnitOfTemperature.FAHRENHEIT:
