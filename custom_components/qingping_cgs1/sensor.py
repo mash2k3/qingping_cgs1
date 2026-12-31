@@ -757,8 +757,16 @@ async def async_setup_entry(
                                 _write_batch_to_influxdb(hass, batch_points, entity_id_map)
                             )
 
-                if payload.get("need_ack") == 1:
-                    ack_payload = json.dumps({"type": "17", "ack": 1})
+                # Air Monitor MQTT §2.2: type 18 acknowledges the history upload by ID.
+                message_id = payload.get("id")
+                if payload.get("need_ack") == 1 and type(message_id) is int:
+                    ack_payload = json.dumps({
+                        "type": "18",
+                        "ack_id": message_id,
+                        "code": 0,
+                        "desc": "",
+                        "timestamp": current_timestamp,
+                    })
                     ack_topic = f"{MQTT_TOPIC_PREFIX}/{mac}/down"
                     hass.async_create_task(
                         mqtt.async_publish(hass, ack_topic, ack_payload)
