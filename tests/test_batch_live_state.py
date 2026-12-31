@@ -1,4 +1,4 @@
-"""Tests: type 17 history batches must not overwrite live (type 12) readings."""
+"""Tests for type 17 history batches, live readings and acknowledgements."""
 from __future__ import annotations
 
 import json
@@ -86,7 +86,7 @@ def test_empty_or_invalid_batch():
 
 @pytest.fixture
 async def cgs2(hass):
-    """Set up a CGS2 sensor platform and return (send_message, sensors)."""
+    """Set up a CGS2 sensor platform and return (send_message, sensors, publish)."""
     entry = MagicMock()
     entry.entry_id = "cgs2_entry"
     entry.data = {"mac": "582D34705CDD", "name": "Air Monitor", "model": "CGS2"}
@@ -105,7 +105,7 @@ async def cgs2(hass):
         "custom_components.qingping_cgs1.sensor.mqtt.async_subscribe", fake_subscribe
     ), patch(
         "custom_components.qingping_cgs1.sensor.mqtt.async_publish", AsyncMock()
-    ), patch(
+    ) as publish, patch(
         "custom_components.qingping_cgs1.sensor.async_track_time_interval",
         MagicMock(),
     ), patch(
@@ -126,7 +126,7 @@ async def cgs2(hass):
         def send(payload):
             captured["cb"](SimpleNamespace(payload=json.dumps(payload).encode()))
 
-        yield send, {getattr(e, "_sensor_type", None): e for e in added}
+        yield send, {getattr(e, "_sensor_type", None): e for e in added}, publish
         await hass.async_block_till_done()
 
 
@@ -137,7 +137,7 @@ def _co2(value, ts):
 # Setup schedules a delayed config publish (asyncio.sleep(2)) that outlives the test.
 @pytest.mark.parametrize("expected_lingering_tasks", [True])
 async def test_type17_batch_does_not_overwrite_live_reading(cgs2):
-    send, sensors = cgs2
+    send, sensors, _ = cgs2
     co2 = sensors["co2"]
     now = int(time.time())
 
@@ -151,8 +151,48 @@ async def test_type17_batch_does_not_overwrite_live_reading(cgs2):
 
 @pytest.mark.parametrize("expected_lingering_tasks", [True])
 async def test_type17_batch_sets_value_when_no_realtime_data(cgs2):
-    send, sensors = cgs2
+    send, sensors, _ = cgs2
     now = int(time.time())
 
     send({"type": "17", "sensorData": [_co2(700, now - 120), _co2(650, now - 60)]})
     assert sensors["co2"].native_value == 650
+
+
+@pytest.mark.parametrize("expected_lingering_tasks", [True])
+async def test_type17_acknowledges_history_by_message_id(hass, cgs2):
+    send, _, publish = cgs2
+    with patch("custom_components.qingping_cgs1.sensor.time") as clock:
+        clock.time.return_value = NOW + 0.5
+        send({
+            "type": "17",
+            "id": 448,
+            "need_ack": 1,
+            "timestamp": NOW - 10,
+            "sensorData": [_co2(700, NOW - 60)],
+        })
+    await hass.async_block_till_done()
+
+    publish.assert_awaited_once()
+    _, topic, payload = publish.await_args.args
+    assert topic == "qingping/582D34705CDD/down"
+    assert json.loads(payload) == {
+        "type": "18",
+        "ack_id": 448,
+        "code": 0,
+        "desc": "",
+        "timestamp": NOW,
+    }
+
+
+@pytest.mark.parametrize("expected_lingering_tasks", [True])
+@pytest.mark.parametrize("message", [
+    {"type": "17", "id": 448},
+    {"type": "17", "id": 448, "need_ack": 0},
+    {"type": "17", "need_ack": 1},
+    {"type": "17", "id": True, "need_ack": 1},
+    {"type": "12", "id": 448, "need_ack": 1},
+])
+async def test_skips_unrequested_or_invalid_ack(cgs2, message):
+    send, _, publish = cgs2
+    send({**message, "sensorData": [_co2(700, NOW - 60)]})
+    publish.assert_not_called()
