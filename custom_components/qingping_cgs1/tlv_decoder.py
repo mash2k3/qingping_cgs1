@@ -164,21 +164,21 @@ def decode_sensor_data_v2(byte_array: bytes) -> dict[str, Any]:
 
     sensor_type = byte_array[4]
     
+    # Each supported TLV v2 format starts with signed tenths of a degree Celsius.
+    temperature_val = int.from_bytes(byte_array[5:7], "little", signed=True)
+
     if sensor_type == 1:  # Temperature + Humidity
         if len(byte_array) >= 9:
-            temperature_val = bytes_to_int_little_endian(byte_array[5:7])
             humidity_val = bytes_to_int_little_endian(byte_array[7:9])
             sensor_data["temperature"] = temperature_val / 10.0
             sensor_data["humidity"] = humidity_val / 10.0
             
     elif sensor_type == 2:  # Temperature only
         if len(byte_array) >= 7:
-            temperature_val = bytes_to_int_little_endian(byte_array[5:7])
             sensor_data["temperature"] = temperature_val / 10.0
             
     elif sensor_type == 3:  # Temperature + Humidity + Pressure
         if len(byte_array) >= 11:
-            temperature_val = bytes_to_int_little_endian(byte_array[5:7])
             humidity_val = bytes_to_int_little_endian(byte_array[7:9])
             pressure_val = bytes_to_int_little_endian(byte_array[9:11])
             sensor_data["temperature"] = temperature_val / 10.0
@@ -187,7 +187,6 @@ def decode_sensor_data_v2(byte_array: bytes) -> dict[str, Any]:
             
     elif sensor_type == 4:  # Temperature + Humidity + CO2
         if len(byte_array) >= 11:
-            temperature_val = bytes_to_int_little_endian(byte_array[5:7])
             humidity_val = bytes_to_int_little_endian(byte_array[7:9])
             co2_val = bytes_to_int_little_endian(byte_array[9:11])
             sensor_data["temperature"] = temperature_val / 10.0
@@ -196,7 +195,6 @@ def decode_sensor_data_v2(byte_array: bytes) -> dict[str, Any]:
             
     elif sensor_type == 10:  # Full environment monitor ("CGR1W", "CGR1PW")
         if len(byte_array) >= 23:
-            temperature_val = bytes_to_int_little_endian(byte_array[5:7])
             humidity_val = bytes_to_int_little_endian(byte_array[7:9])
             co2_val = bytes_to_int_little_endian(byte_array[9:11])
             pm25_val = bytes_to_int_little_endian(byte_array[11:13])
