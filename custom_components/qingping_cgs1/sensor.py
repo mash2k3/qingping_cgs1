@@ -124,6 +124,66 @@ MQTT_PUBLISH_RETRY_LIMIT = 3
 MQTT_PUBLISH_RETRY_DELAY = 5  # seconds
 SETTING_CHANGE_DELAY = 5  # seconds delay before publishing setting changes
 
+# Broad sanity checks for decoded values, before rounding or unit conversion.
+# These are fallback limits, not the rated ranges of every supported device.
+_DEFAULT_RANGES = {
+    SENSOR_TEMPERATURE: (-50, 100),
+    SENSOR_HUMIDITY: (0, 100),
+    SENSOR_CO2: (0, 50000),
+    SENSOR_PM25: (0, 5000),
+    SENSOR_PM10: (0, 5000),
+    SENSOR_ETVOC: (0, 500),
+    SENSOR_NOISE: (0, 150),
+    SENSOR_BATTERY: (0, 100),
+}
+_MODEL_RANGES = {
+    # https://www.qingping.co/air-monitor-lite/specifications/
+    "CGDN1": {
+        SENSOR_TEMPERATURE: (0, 40),
+        SENSOR_HUMIDITY: (0, 95),
+        SENSOR_CO2: (400, 9999),
+        SENSOR_PM25: (0, 500),
+        SENSOR_PM10: (0, 500),
+    },
+    # https://www.qingping.co/air-monitor-2/specifications/
+    "CGS2": {
+        SENSOR_TEMPERATURE: (-10, 60),
+        SENSOR_HUMIDITY: (0, 99),
+        SENSOR_CO2: (400, 9999),
+        SENSOR_PM25: (0, 999),
+        SENSOR_PM10: (0, 999),
+        SENSOR_NOISE: (36, 95),
+    },
+}
+_CGS2_ETVOC_MG_M3 = (0.005, 9.999)
+
+
+def _reading_value(key: str, reading: object, model: str) -> float | None:
+    """Check one JSON or decoded TLV measurement independently of its neighbours."""
+    if isinstance(reading, dict):
+        # Battery status describes charging. Some devices omit sensor status.
+        if key != SENSOR_BATTERY and reading.get("status", 0) not in (0, "0"):
+            return None
+        reading = reading.get("value")
+    if isinstance(reading, bool) or not isinstance(reading, (int, float, str)):
+        return None
+    try:
+        value = float(reading)
+    except (ValueError, OverflowError):
+        return None
+    if not math.isfinite(value) or abs(value) == 99999:
+        return None
+    # TLV "tvoc" is an index, whereas CGS1 JSON "tvoc" is in ppb.
+    if key == SENSOR_TLV_ETVOC and model in TLV_MODELS:
+        key = SENSOR_ETVOC
+    limits = _MODEL_RANGES.get(model, {}).get(key, _DEFAULT_RANGES.get(key))
+    if limits is not None and not limits[0] <= value <= limits[1]:
+        return None
+    if key in (SENSOR_TVOC, SENSOR_PRESSURE, SENSOR_LIGHT) and value < 0:
+        return None
+    return value
+
+
 # Limit CO2 error handling to the reported model for now.
 # Add other supported models after confirming the same error behavior.
 CO2_ERROR_MODELS = frozenset({"CGP22C"})
@@ -375,7 +435,7 @@ def _json_point_timestamp(point: dict) -> int:
         ts_data = ts_data.get("value")
     try:
         return int(ts_data) if ts_data else 0
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -694,15 +754,9 @@ async def async_setup_entry(
                     if not sensor.hass:
                         continue
                     if sensor._sensor_type in latest:
-                        s_data = latest[sensor._sensor_type]
-                        if isinstance(s_data, dict):
-                            value = s_data.get("value")
-                            if value is not None:
-                                sensor.update_from_latest_data(value)
-                                if sensor._sensor_type == SENSOR_BATTERY and battery_charging is not None:
-                                    sensor.update_battery_charging(battery_charging)
-                        elif s_data is not None:
-                            sensor.update_from_latest_data(s_data)
+                        sensor.update_from_latest_data(latest[sensor._sensor_type])
+                        if sensor._sensor_type == SENSOR_BATTERY and battery_charging is not None:
+                            sensor.update_battery_charging(battery_charging)
 
                 batch_points = []
                 for item in sensor_data:
@@ -710,23 +764,21 @@ async def async_setup_entry(
                         continue
                     point = {}
                     ts = _json_point_timestamp(item)
-                    if ts == 0:
+                    if ts <= 0:
                         continue
-                    point["timestamp"] = ts
                     for key in ["temperature", "humidity", "co2", "pm25", "pm10", "tvoc"]:
                         if key in item:
-                            s_data = item[key]
-                            if isinstance(s_data, dict):
-                                val = s_data.get("value")
-                                if val is not None:
-                                    point[key] = float(val)
-                            elif s_data is not None:
-                                point[key] = float(s_data)
-                    batch_points.append(point)
+                            value = _reading_value(key, item[key], model)
+                            if value is not None:
+                                point[key] = value
+                    if point:
+                        point["timestamp"] = ts
+                        batch_points.append(point)
 
                 if batch_points:
                     sensor_map = {}
-                    sample = batch_points[0]
+                    # The first point may be missing a filtered field.
+                    sample = {key for point in batch_points for key in point}
                     if "temperature" in sample:
                         sensor_map["temperature"] = ("Temperature", "°C")
                     if "humidity" in sample:
@@ -770,6 +822,8 @@ async def async_setup_entry(
             # Type 12 and other standard sensor data
             live_state["last_realtime_rx"] = current_timestamp
             for data in sensor_data:
+                if not isinstance(data, dict):
+                    continue
                 battery_charging = None
                 battery_status = None
                 if SENSOR_BATTERY in data:
@@ -786,22 +840,9 @@ async def async_setup_entry(
                     if not sensor.hass:
                         continue
                     if sensor._sensor_type in data:
-                        s_data = data[sensor._sensor_type]
-                        if isinstance(s_data, dict):
-                            value = s_data.get("value")
-                            status = s_data.get("status")
-                            if sensor._sensor_type in [SENSOR_PM10, SENSOR_PM25] and value == 99999:
-                                sensor.set_unavailable()
-                            elif value is not None:
-                                sensor.update_from_latest_data(value)
-                                if sensor._sensor_type == SENSOR_BATTERY and battery_charging is not None:
-                                    sensor.update_battery_charging(battery_charging)
-                        else:
-                            value = s_data
-                            if value is not None:
-                                sensor.update_from_latest_data(value)
-                                if sensor._sensor_type == SENSOR_BATTERY and battery_charging is not None:
-                                    sensor.update_battery_charging(battery_charging)
+                        sensor.update_from_latest_data(data[sensor._sensor_type])
+                        if sensor._sensor_type == SENSOR_BATTERY and battery_charging is not None:
+                            sensor.update_battery_charging(battery_charging)
 
         except json.JSONDecodeError:
             _LOGGER.error("Invalid JSON in MQTT message: %s", message.payload)
@@ -877,7 +918,18 @@ async def async_setup_entry(
                     f"importing to statistics, using latest for entity state"
                 )
                 sensor_map = {}
-                sample = sensor_data[0]
+                batch_points = []
+                for item in sensor_data:
+                    point = {}
+                    for key in ("temperature", "humidity", "co2", "pressure"):
+                        if key in item:
+                            value = _reading_value(key, item[key], model)
+                            if value is not None:
+                                point[key] = value
+                    if point and item.get("timestamp", 0) > 0:
+                        point["timestamp"] = item["timestamp"]
+                        batch_points.append(point)
+                sample = {key for point in batch_points for key in point}
                 if "temperature" in sample:
                     sensor_map["temperature"] = ("Temperature", "°C")
                 if "humidity" in sample:
@@ -889,7 +941,7 @@ async def async_setup_entry(
                 if sensor_map:
                     hass.async_create_task(
                         _import_batch_statistics(
-                            hass, mac, name, sensor_data, sensor_map
+                            hass, mac, name, batch_points, sensor_map
                         )
                     )
                     # Also write to InfluxDB with original timestamps
@@ -902,7 +954,7 @@ async def async_setup_entry(
                     }
                     if entity_id_map:
                         hass.async_create_task(
-                            _write_batch_to_influxdb(hass, sensor_data, entity_id_map)
+                            _write_batch_to_influxdb(hass, batch_points, entity_id_map)
                         )
             else:
                 data = sensor_data[0] if isinstance(sensor_data, list) else sensor_data
@@ -1246,6 +1298,11 @@ class QingpingDeviceSensor(CoordinatorEntity, SensorEntity):
     @callback
     def update_from_latest_data(self, value):
         """Update the sensor with the latest data."""
+        model = self._config_entry.data[CONF_MODEL]
+        value = _reading_value(self._sensor_type, value, model)
+        if value is None:
+            self.set_unavailable()
+            return
         try:
             if self._sensor_type == SENSOR_TEMPERATURE:
                 temp_celsius = float(value)
@@ -1260,7 +1317,6 @@ class QingpingDeviceSensor(CoordinatorEntity, SensorEntity):
             elif self._sensor_type == SENSOR_PRESSURE:
                 self._attr_native_value = round(float(value), 2)
             elif self._sensor_type == SENSOR_TLV_ETVOC or self._sensor_type == SENSOR_TVOC:
-                model = self._config_entry.data.get(CONF_MODEL)    
                 if model == "CGS1":
                     # CGS1 JSON device - uses TVOC with ppb/ppm/mg/m³
                     tvoc_unit = self.coordinator.data.get(CONF_TVOC_UNIT, "ppb")
@@ -1312,6 +1368,11 @@ class QingpingDeviceSensor(CoordinatorEntity, SensorEntity):
                     # Convert VOC index to mg/m³ (this is an approximate conversion)
                     etvoc_value = (math.log(501-etvoc_value) - 6.24) * -2215.4
                     etvoc_value = (etvoc_value*4.5*10 + 5) / 10 / 1000
+                    if model == "CGS2":
+                        lower, upper = _CGS2_ETVOC_MG_M3
+                        if not lower <= etvoc_value <= upper:
+                            self.set_unavailable()
+                            return
                     etvoc_value = round(etvoc_value, 3)
                 self._attr_native_value = etvoc_value
                 # Set unit to None if "index" is selected (no unit), otherwise use the unit
@@ -1429,18 +1490,7 @@ class QingpingDeviceSensor(CoordinatorEntity, SensorEntity):
         status_sensor = next((sensor for sensor in sensors if isinstance(sensor, QingpingDeviceStatusSensor)), None)
         is_online = status_sensor.native_value == "online" if status_sensor else False
         
-        # For PM sensors, also check if they are disabled
-        if self._sensor_type in [SENSOR_PM10, SENSOR_PM25]:
-            return is_online and not self._is_unavailable
-
-        # Keep device connectivity and measurement availability separate.
-        if (
-            self._sensor_type == SENSOR_CO2
-            and self._config_entry.data.get(CONF_MODEL) in CO2_ERROR_MODELS
-        ):
-            return is_online and not self._is_unavailable
-        
-        return is_online
+        return is_online and not self._is_unavailable
 
     async def async_added_to_hass(self) -> None:
         """Run when entity about to be added to hass."""
